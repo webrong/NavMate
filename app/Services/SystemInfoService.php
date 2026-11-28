@@ -69,46 +69,109 @@ class SystemInfoService
         try {
             $driver = config('database.default');
             $version = DB::selectOne('SELECT VERSION() as v')?->v ?? 'unknown';
-
             $dbName = config('database.connections.'.$driver.'.database');
-            $sizeResult = DB::selectOne(
-                'SELECT ROUND(SUM(DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) as size_mb
-                 FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = ?',
-                [$dbName]
-            );
-            $sizeMb = $sizeResult?->size_mb ?? 0;
 
-            $connections = DB::selectOne("SHOW STATUS LIKE 'Threads_connected'");
-            $connections = $connections?->Value ?? 0;
-
-            $tables = [];
-            $tableRows = DB::select(
-                'SELECT TABLE_NAME as table_name, TABLE_ROWS as table_rows,
-                        ROUND((DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) as size_mb
-                 FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = ?
-                 ORDER BY (DATA_LENGTH + INDEX_LENGTH) DESC',
-                [$dbName]
-            );
-            foreach ($tableRows as $row) {
-                $tables[$row->table_name] = [
-                    'rows' => (int) $row->table_rows,
-                    'size_mb' => (float) $row->size_mb,
-                ];
+            if ($driver === 'pgsql') {
+                return $this->databaseInfoPgsql($version, $dbName);
             }
 
-            return [
-                'driver' => $driver,
-                'version' => $version,
-                'database' => $dbName,
-                'size_mb' => (float) $sizeMb,
-                'connections' => (int) $connections,
-                'tables' => $tables,
-            ];
+            return $this->databaseInfoMysql($version, $dbName);
         } catch (\Throwable $e) {
             return ['error' => $e->getMessage()];
         }
+    }
+
+    /**
+     * Database info (MySQL / MariaDB)
+     */
+    protected function databaseInfoMysql(string $version, string $dbName): array
+    {
+        $sizeResult = DB::selectOne(
+            'SELECT ROUND(SUM(DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) as size_mb
+             FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = ?',
+            [$dbName]
+        );
+        $sizeMb = $sizeResult?->size_mb ?? 0;
+
+        $connections = DB::selectOne("SHOW STATUS LIKE 'Threads_connected'");
+        $connections = $connections?->Value ?? 0;
+
+        $tables = [];
+        $tableRows = DB::select(
+            'SELECT TABLE_NAME as table_name, TABLE_ROWS as table_rows,
+                    ROUND((DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) as size_mb
+             FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = ?
+             ORDER BY (DATA_LENGTH + INDEX_LENGTH) DESC',
+            [$dbName]
+        );
+        foreach ($tableRows as $row) {
+            $tables[$row->table_name] = [
+                'rows' => (int) $row->table_rows,
+                'size_mb' => (float) $row->size_mb,
+            ];
+        }
+
+        return [
+            'driver' => 'mysql',
+            'version' => $version,
+            'database' => $dbName,
+            'size_mb' => (float) $sizeMb,
+            'connections' => (int) $connections,
+            'tables' => $tables,
+        ];
+    }
+
+    /**
+     * Database info (PostgreSQL)
+     */
+    protected function databaseInfoPgsql(string $version, string $dbName): array
+    {
+        $schema = 'public'; // PG 的 schema 名，不是数据库名
+
+        $sizeResult = DB::selectOne(
+            'SELECT ROUND(SUM(pg_total_relation_size(c.oid)) / 1024 / 1024, 2) as size_mb
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = ? AND c.relkind IN (\'r\', \'m\')',
+            [$schema]
+        );
+        $sizeMb = $sizeResult?->size_mb ?? 0;
+
+        $connections = DB::selectOne(
+            'SELECT count(*) as cnt FROM pg_stat_activity WHERE datname = ?',
+            [$dbName]
+        );
+        $connections = $connections?->cnt ?? 0;
+
+        $tables = [];
+        $tableRows = DB::select(
+            'SELECT c.relname as table_name,
+                    n_live_tup as table_rows,
+                    ROUND(pg_total_relation_size(c.oid) / 1024 / 1024, 2) as size_mb
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+             WHERE n.nspname = ? AND c.relkind IN (\'r\', \'m\')
+             ORDER BY pg_total_relation_size(c.oid) DESC',
+            [$schema]
+        );
+        foreach ($tableRows as $row) {
+            $tables[$row->table_name] = [
+                'rows' => (int) $row->table_rows,
+                'size_mb' => (float) $row->size_mb,
+            ];
+        }
+
+        return [
+            'driver' => 'pgsql',
+            'version' => $version,
+            'database' => $dbName,
+            'size_mb' => (float) $sizeMb,
+            'connections' => (int) $connections,
+            'tables' => $tables,
+        ];
     }
 
     /**
